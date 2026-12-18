@@ -1,0 +1,16 @@
+RewriteEngine On
+
+# Pasar header Authorization a PHP (Apache lo filtra por defecto)
+RewriteCond %{HTTP:Authorization} .+
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+# Redirigir todo al Front Controller excepto archivos estáticos
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^(.*)$ index.php [QSA,L]
+
+# Seguridad: ocultar archivos sensibles
+<FilesMatch "\.(env|ini|log|sql)$">
+    Order Allow,Deny
+    Deny from all
+</FilesMatch>

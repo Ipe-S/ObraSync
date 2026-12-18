@@ -1,0 +1,296 @@
+<?php
+/**
+ * SGR - Router
+ * 
+ * Intercepta la solicitud HTTP, resuelve la ruta contra modulos_rutas,
+ * ejecuta la cadena de middlewares y despacha al controlador correcto.
+ * 
+ * Flujo:
+ * 1. Extraer path y método HTTP del Request
+ * 2. Buscar ruta en BD (modulos_rutas)
+ * 3. Ejecutar Middleware pipeline (sesión → módulo habilitado → permisos RBAC)
+ * 4. Despachar al controlador/acción registrado
+ */
+
+namespace App\Core;
+
+use App\Middleware\AuthMiddleware;
+use App\Middleware\ModuleMiddleware;
+use App\Middleware\RBACMiddleware;
+
+class Router
+{
+    private Request $request;
+    private Response $response;
+
+    /**
+     * Rutas registradas manualmente (para endpoints que no están en BD)
+     * Formato: ['METHOD' => ['/path' => ['controller' => 'Class', 'action' => 'method']]]
+     */
+    private array $staticRoutes = [];
+
+    /**
+     * Rutas que no requieren autenticación
+     */
+    private array $publicRoutes = [
+        '/api/auth/login',
+        '/api/auth/logout',
+        '/api/health',
+        '/',
+    ];
+
+    /**
+     * Rutas que requieren autenticación pero NO control RBAC
+     * (son endpoints internos del sistema, no módulos registrados)
+     */
+    private array $authOnlyRoutes = [
+        '/api/auth/menu',
+        '/api/auth/perfil',
+        '/api/auth/avatar',
+        '/api/auth/cambiar-password',
+    ];
+
+    public function __construct(Request $request, Response $response)
+    {
+        $this->request  = $request;
+        $this->response = $response;
+        $this->registerStaticRoutes();
+    }
+
+    /**
+     * Registrar rutas estáticas del sistema (auth, health, etc.)
+     */
+    private function registerStaticRoutes(): void
+    {
+        // Autenticación
+        $this->addRoute('POST', '/api/auth/login', 'App\\Controllers\\AuthController', 'login');
+        $this->addRoute('POST', '/api/auth/logout', 'App\\Controllers\\AuthController', 'logout');
+        $this->addRoute('GET', '/api/auth/menu', 'App\\Controllers\\AuthController', 'menu');
+        $this->addRoute('GET', '/api/auth/perfil', 'App\\Controllers\\AuthController', 'perfil');
+        $this->addRoute('PUT', '/api/auth/perfil', 'App\\Controllers\\AuthController', 'actualizarPerfil');
+        $this->addRoute('POST', '/api/auth/avatar', 'App\\Controllers\\AuthController', 'subirAvatar');
+        $this->addRoute('POST', '/api/auth/cambiar-password', 'App\\Controllers\\AuthController', 'cambiarPassword');
+
+        // Health check
+        $this->addRoute('GET', '/api/health', 'App\\Controllers\\HealthController', 'check');
+
+        // Auditoría (solo lectura; el módulo ya existía registrado en sis.ModulosRutas)
+        $this->addRoute('GET', '/api/auditoria', 'App\\Controllers\\AuditoriaController', 'index');
+        $this->addRoute('GET', '/api/auditoria/acciones', 'App\\Controllers\\AuditoriaController', 'acciones');
+
+        // Gestor de Módulos (Switchboard)
+        $this->addRoute('GET', '/api/admin/modulos', 'App\\Controllers\\ModulosController', 'index');
+        $this->addRoute('POST', '/api/admin/modulos', 'App\\Controllers\\ModulosController', 'store');
+        $this->addRoute('PUT', '/api/admin/modulos', 'App\\Controllers\\ModulosController', 'update');
+        $this->addRoute('PATCH', '/api/admin/modulos', 'App\\Controllers\\ModulosController', 'toggle');
+        $this->addRoute('DELETE', '/api/admin/modulos', 'App\\Controllers\\ModulosController', 'destroy');
+
+        // Bloques de Módulos (secciones del menú lateral) — sub-recurso de Gestor de Módulos,
+        // hereda su RBAC vía la regla de prefijo de RBACMiddleware
+        $this->addRoute('GET', '/api/admin/modulos/bloques', 'App\\Controllers\\BloquesModulosController', 'index');
+        $this->addRoute('POST', '/api/admin/modulos/bloques', 'App\\Controllers\\BloquesModulosController', 'store');
+        $this->addRoute('PUT', '/api/admin/modulos/bloques', 'App\\Controllers\\BloquesModulosController', 'update');
+        $this->addRoute('PATCH', '/api/admin/modulos/bloques', 'App\\Controllers\\BloquesModulosController', 'toggle');
+
+        // Gestión de Usuarios
+        $this->addRoute('GET', '/api/admin/usuarios', 'App\\Controllers\\UsuariosController', 'index');
+        $this->addRoute('POST', '/api/admin/usuarios', 'App\\Controllers\\UsuariosController', 'store');
+        $this->addRoute('PUT', '/api/admin/usuarios', 'App\\Controllers\\UsuariosController', 'update');
+        $this->addRoute('PATCH', '/api/admin/usuarios', 'App\\Controllers\\UsuariosController', 'toggle');
+        $this->addRoute('DELETE', '/api/admin/usuarios', 'App\\Controllers\\UsuariosController', 'destroy');
+        $this->addRoute('POST', '/api/admin/usuarios/roles', 'App\\Controllers\\UsuariosController', 'syncRoles');
+        $this->addRoute('POST', '/api/admin/usuarios/reset-password', 'App\\Controllers\\UsuariosController', 'resetPassword');
+
+        // Gestión de Roles
+        $this->addRoute('GET', '/api/admin/roles', 'App\\Controllers\\RolesController', 'index');
+        $this->addRoute('POST', '/api/admin/roles', 'App\\Controllers\\RolesController', 'store');
+        $this->addRoute('PUT', '/api/admin/roles', 'App\\Controllers\\RolesController', 'update');
+        $this->addRoute('PATCH', '/api/admin/roles', 'App\\Controllers\\RolesController', 'toggle');
+        $this->addRoute('DELETE', '/api/admin/roles', 'App\\Controllers\\RolesController', 'destroy');
+
+        // Roles - Matriz de Permisos
+        $this->addRoute('GET', '/api/admin/roles/permisos', 'App\\Controllers\\RolesController', 'getPermissions');
+        $this->addRoute('POST', '/api/admin/roles/permisos', 'App\\Controllers\\RolesController', 'syncPermissions');
+        $this->addRoute('POST', '/api/admin/roles/toggle-permiso', 'App\\Controllers\\RolesController', 'togglePermission');
+
+        // Roles - Usuarios asignados
+        $this->addRoute('GET', '/api/admin/roles/usuarios', 'App\\Controllers\\RolesController', 'getUsers');
+        $this->addRoute('POST', '/api/admin/roles/usuarios', 'App\\Controllers\\RolesController', 'assignUser');
+        $this->addRoute('DELETE', '/api/admin/roles/usuarios', 'App\\Controllers\\RolesController', 'removeUser');
+
+        // Dashboard
+        $this->addRoute('GET', '/api/dashboard', 'App\\Controllers\\DashboardController', 'index');
+
+        // Vista principal (SPA shell)
+        $this->addRoute('GET', '/', 'App\\Controllers\\AppController', 'index');
+    }
+
+    /**
+     * Registrar una ruta estática
+     */
+    public function addRoute(string $method, string $path, string $controller, string $action): void
+    {
+        $this->staticRoutes[strtoupper($method)][$path] = [
+            'controller' => $controller,
+            'action'     => $action,
+        ];
+    }
+
+    /**
+     * Despachar la solicitud
+     */
+    public function dispatch(): void
+    {
+        $method = $this->request->getMethod();
+        $path   = $this->request->getPath();
+
+        // 1. Buscar en rutas estáticas
+        $route = $this->resolveStaticRoute($method, $path);
+
+        if ($route === null) {
+            // Si es una petición API, devolver JSON 404
+            if (str_starts_with($path, '/api/')) {
+                $this->response->notFound("Ruta no encontrada: [{$method}] {$path}");
+                return;
+            }
+
+            // Para peticiones de navegador, mostrar página 404 con redirección al login
+            $this->response->view('errors.404', [], 404);
+            return;
+        }
+
+        // 2. Ejecutar pipeline de middlewares (excepto rutas públicas)
+        if (!$this->isPublicRoute($path)) {
+            $middlewareResult = $this->executeMiddlewarePipeline($method, $path);
+
+            if ($middlewareResult !== true) {
+                // El middleware ya envió la respuesta de error
+                return;
+            }
+        }
+
+        // 3. Despachar al controlador
+        $this->dispatchToController($route['controller'], $route['action']);
+    }
+
+    /**
+     * Resolver ruta en el registro estático
+     */
+    private function resolveStaticRoute(string $method, string $path): ?array
+    {
+        // Match exacto
+        if (isset($this->staticRoutes[$method][$path])) {
+            return $this->staticRoutes[$method][$path];
+        }
+
+        // Match con parámetros de ruta (ej: /api/admin/modulos/uuid)
+        foreach ($this->staticRoutes[$method] ?? [] as $routePath => $routeConfig) {
+            $pattern = $this->pathToRegex($routePath);
+            if (preg_match($pattern, $path, $matches)) {
+                // Extraer parámetros nombrados
+                $params = array_filter($matches, 'is_string', ARRAY_FILTER_USE_KEY);
+                $routeConfig['params'] = $params;
+                return $routeConfig;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Convertir path con placeholders a regex
+     * Ejemplo: /api/users/{id} → /^\/api\/users\/(?P<id>[^\/]+)$/
+     */
+    private function pathToRegex(string $path): string
+    {
+        $pattern = preg_replace('/\{(\w+)\}/', '(?P<$1>[^\/]+)', $path);
+        return '#^' . $pattern . '$#';
+    }
+
+    /**
+     * Verificar si la ruta es pública (no requiere auth)
+     */
+    private function isPublicRoute(string $path): bool
+    {
+        foreach ($this->publicRoutes as $publicPath) {
+            if ($path === $publicPath) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Verificar si la ruta solo requiere autenticación (sin RBAC)
+     */
+    private function isAuthOnlyRoute(string $path): bool
+    {
+        foreach ($this->authOnlyRoutes as $authPath) {
+            if ($path === $authPath) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Ejecutar la cadena de middlewares en orden
+     * 
+     * Pipeline:
+     * 1. AuthMiddleware - Validar sesión/token activo
+     * 2. ModuleMiddleware - Verificar que el módulo esté habilitado
+     * 3. RBACMiddleware - Verificar permisos del rol para método+ruta
+     * 
+     * @return bool|void true si todos pasan, void si alguno envía error
+     */
+    private function executeMiddlewarePipeline(string $method, string $path): bool
+    {
+        // 1. Autenticación (siempre)
+        $authMiddleware = new AuthMiddleware($this->request, $this->response);
+        if (!$authMiddleware->handle()) {
+            return false;
+        }
+
+        // Rutas que solo requieren auth (sin RBAC ni verificación de módulo)
+        if ($this->isAuthOnlyRoute($path)) {
+            return true;
+        }
+
+        // 2. Módulo habilitado
+        $moduleMiddleware = new ModuleMiddleware($this->request, $this->response);
+        if (!$moduleMiddleware->handle($path)) {
+            return false;
+        }
+
+        // 3. Control de acceso RBAC
+        $rbacMiddleware = new RBACMiddleware($this->request, $this->response);
+        if (!$rbacMiddleware->handle($method, $path)) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Instanciar controlador y ejecutar acción
+     */
+    private function dispatchToController(string $controllerClass, string $action): void
+    {
+        // Verificar que el controlador existe
+        if (!class_exists($controllerClass)) {
+            $this->response->internalError("Controlador no encontrado: {$controllerClass}");
+            return;
+        }
+
+        $controller = new $controllerClass($this->request, $this->response);
+
+        // Verificar que el método existe
+        if (!method_exists($controller, $action)) {
+            $this->response->internalError("Acción no encontrada: {$controllerClass}::{$action}");
+            return;
+        }
+
+        // Ejecutar acción
+        $controller->$action();
+    }
+}

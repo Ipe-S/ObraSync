@@ -1,0 +1,26 @@
+# Volúmenes Docker
+sqldata/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Logs
+*.log
+
+# Env local (secretos)
+.env
+
+# Archivos subidos por usuarios (avatares)
+public/assets/uploads/*
+!public/assets/uploads/.gitkeep
+!public/assets/uploads/avatars/.gitkeep
+
+# Certificados HTTPS internos — incluyen claves privadas
+docker/certs/
